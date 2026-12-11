@@ -37,22 +37,29 @@ def test_explicit_schedule_id_is_found_in_failed(monkeypatch):
     assert seen == [(610, "f1")]
 
 
-def test_requeue_writes_pending_manifest_and_moves_files(monkeypatch):
+def test_requeue_rewrites_manifest_in_place_and_moves_files(monkeypatch):
+    """The CI service account cannot create Drive files, so requeue must update in place."""
     import pipeline.drive_storage as ds
     from datetime import datetime
     monkeypatch.setattr(rsu, "_find_manifest",
                         lambda svc, sid: ({"schedule_id": sid, "drive_file_id": "vid",
                                            "scheduled_at": "old", "retry_count": 3}, "man", "failed"))
-    uploaded, moves = [], []
-    monkeypatch.setattr(ds, "upload_to_drive",
-                        lambda path, folder_name: uploaded.append((folder_name, json.loads(path.read_text()))))
+    monkeypatch.setattr(ds, "upload_to_drive", lambda *a, **k: pytest.fail("must not create files"))
+    updated, moves = [], []
+
+    class Files:
+        def update(self, fileId, media_body):
+            updated.append((fileId, json.loads(open(media_body._filename).read())))
+            return type("R", (), {"execute": lambda self: {}})()
+
+    service = type("S", (), {"files": lambda self: Files()})()
     monkeypatch.setattr(ds, "move_drive_file", lambda fid, dest: moves.append((fid, dest)))
 
-    assert rsu._requeue(None, 598, datetime(2026, 12, 11, 15, 30))
-    folder, manifest = uploaded[0]
-    assert folder == "pending"
+    assert rsu._requeue(service, 598, datetime(2026, 12, 11, 15, 30))
+    fid, manifest = updated[0]
+    assert fid == "man"
     assert manifest["scheduled_at"] == "2026-12-11 15:30:00" and manifest["retry_count"] == 0
-    assert moves == [("vid", "pending"), ("man", "uploaded")]
+    assert moves == [("vid", "pending"), ("man", "pending")]
 
 
 def test_requeue_mode_parses_list(monkeypatch):

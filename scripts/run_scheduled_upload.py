@@ -341,8 +341,13 @@ def _find_manifest(service, schedule_id):
 
 
 def _requeue(service, schedule_id, when_utc) -> bool:
-    """Move a failed upload back to pending/ with a new scheduled_at. Returns True on success."""
-    from pipeline.drive_storage import move_drive_file, upload_to_drive
+    """Move a failed upload back to pending/ with a new scheduled_at. Returns True on success.
+
+    Rewrites the existing manifest in place: the CI service account has no Drive
+    storage quota, so it can update files but never create them.
+    """
+    from googleapiclient.http import MediaFileUpload
+    from pipeline.drive_storage import _retry_drive, move_drive_file
 
     found = _find_manifest(service, schedule_id)
     if not found:
@@ -350,14 +355,14 @@ def _requeue(service, schedule_id, when_utc) -> bool:
         return False
     data, manifest_id, folder = found
     new = {**data, "scheduled_at": when_utc.strftime("%Y-%m-%d %H:%M:%S"), "retry_count": 0}
-    tmp = Path(tempfile.mkdtemp()) / f"{schedule_id}_requeue_schedule.json"
+    tmp = Path(tempfile.mkdtemp()) / f"{schedule_id}_schedule.json"
     tmp.write_text(json.dumps(new, indent=2))
-    upload_to_drive(tmp, folder_name="pending")
+    _retry_drive(service.files().update(
+        fileId=manifest_id, media_body=MediaFileUpload(str(tmp), mimetype="application/json")).execute)
     if folder == "failed":
-        # Video back to pending/ so failed/'s 14-day cleanup cannot delete it first;
-        # the old manifest goes to uploaded/ so it is never picked up twice.
+        # Video too, so failed/'s 14-day cleanup cannot delete it before it posts.
         move_drive_file(data["drive_file_id"], "pending")
-        move_drive_file(manifest_id, "uploaded")
+        move_drive_file(manifest_id, "pending")
     log.info("Requeued schedule_id=%d for %s UTC", schedule_id, new["scheduled_at"])
     return True
 
