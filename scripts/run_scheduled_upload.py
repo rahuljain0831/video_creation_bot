@@ -324,24 +324,29 @@ def main():
         log.info("Processing specific schedule_id=%d", schedule_id)
 
         from pipeline.drive_storage import download_from_drive, _get_subfolder
-        folder_id = _get_subfolder("pending")
-        results = service.files().list(
-            q=f"'{folder_id}' in parents and name contains '_schedule.json' and trashed=false",
-            spaces="drive",
-            fields="files(id, name)",
-            includeItemsFromAllDrives=True, supportsAllDrives=True,
-        ).execute()
-
         tmp_dir = Path(tempfile.mkdtemp())
-        for f in results.get("files", []):
-            local = tmp_dir / f["name"]
-            download_from_drive(f["id"], local)
-            data = json.loads(local.read_text())
-            if data.get("schedule_id") == schedule_id:
-                success = process_schedule(data, f["id"], service, conn)
-                if conn is not None:
-                    _save_state_db(service, db_path, db_file_id)
-                sys.exit(0 if success else 1)
+        # failed/ too: an explicit schedule_id is how a failed upload is retried by hand.
+        # The video is fetched by its Drive id, so it does not matter which folder it sits in.
+        for folder in ("pending", "failed"):
+            folder_id = _get_subfolder(folder)
+            results = service.files().list(
+                q=f"'{folder_id}' in parents and name contains '_schedule.json' and trashed=false",
+                spaces="drive",
+                fields="files(id, name)",
+                includeItemsFromAllDrives=True, supportsAllDrives=True,
+            ).execute()
+            for f in results.get("files", []):
+                if not f["name"].startswith(f"{schedule_id}_"):
+                    continue
+                local = tmp_dir / f["name"]
+                download_from_drive(f["id"], local)
+                data = json.loads(local.read_text())
+                if data.get("schedule_id") == schedule_id:
+                    log.info("Found manifest for schedule_id=%d in %s/", schedule_id, folder)
+                    success = process_schedule(data, f["id"], service, conn)
+                    if conn is not None:
+                        _save_state_db(service, db_path, db_file_id)
+                    sys.exit(0 if success else 1)
 
         log.warning("No manifest found for schedule_id=%d — likely processed by concurrent run", schedule_id)
         sys.exit(0)
