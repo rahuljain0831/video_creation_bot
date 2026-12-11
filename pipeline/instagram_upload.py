@@ -189,6 +189,46 @@ def _create_media_container(
     return container_id
 
 
+def _create_resumable_reel_container(
+    ig_user_id: str, access_token: str, caption: str, share_to_feed: bool = True,
+) -> tuple[str, str]:
+    """Step 1 for a local Reel: a container that takes the bytes directly.
+
+    Returns (container_id, upload_uri). No public URL is involved, so the Reel
+    no longer depends on anonymous temp hosts (uguu died Dec 2026 and the
+    tmpfiles fallback serves an HTML redirect Meta cannot process).
+    """
+    resp = requests.post(
+        f"{GRAPH_API_BASE}/{ig_user_id}/media",
+        data={"media_type": "REELS", "upload_type": "resumable", "caption": caption,
+              "share_to_feed": str(share_to_feed).lower(), "access_token": access_token},
+        timeout=60,
+    )
+    resp.raise_for_status()
+    result = resp.json()
+    if not result.get("id") or not result.get("uri"):
+        raise RuntimeError(f"Failed to create resumable container: {result}")
+    log.info("Created resumable media container: %s", result["id"])
+    return result["id"], result["uri"]
+
+
+def _send_video_bytes(upload_uri: str, video_path: Path, access_token: str) -> None:
+    """Step 1b: send the whole file to the container's rupload URI in one request."""
+    data = Path(video_path).read_bytes()
+    resp = requests.post(
+        upload_uri,
+        headers={"Authorization": f"OAuth {access_token}", "offset": "0",
+                 "file_size": str(len(data))},
+        data=data,
+        timeout=300,
+    )
+    resp.raise_for_status()
+    result = resp.json()
+    if not result.get("success"):
+        raise RuntimeError(f"Video byte upload failed: {result}")
+    log.info("Sent %d bytes to Instagram", len(data))
+
+
 def _poll_container_status(container_id: str, access_token: str) -> str:
     """Step 2: Poll until the container is ready for publishing."""
     for attempt in range(1, _POLL_MAX_ATTEMPTS + 1):
@@ -264,9 +304,8 @@ def upload_reel(
     """
     Upload a video as an Instagram Reel.
 
-    The Graph API requires the video to be accessible via a public URL.
-    Either pass *video_url* directly (e.g. an S3/GCS pre-signed URL)
-    or host the file yourself and supply the URL.
+    By default the local file's bytes are sent straight to Instagram
+    (resumable upload). Pass *video_url* only to use an already-public URL.
 
     Args:
         video_path: Local path to mp4 file (used for validation / fallback)
@@ -276,7 +315,7 @@ def upload_reel(
         cover_timestamp_ms: Cover image timestamp in milliseconds
         share_to_feed: Also share to Instagram feed grid (default True)
         video_url: Public URL where the video is hosted. If not provided,
-                   the video is auto-uploaded to a temp host.
+                   the file bytes are sent to Instagram directly (resumable upload).
 
     Returns:
         Instagram media ID of the published Reel
@@ -296,9 +335,6 @@ def upload_reel(
             f"Credentials not found: {creds_path}. "
             "Run: python scripts/instagram_auth_setup.py"
         )
-    if not video_url:
-        video_url = _upload_to_temp_host(video_path)
-
     creds = _load_credentials(creds_path)
 
     # Build caption with hashtags
@@ -320,14 +356,19 @@ def upload_reel(
 
     log.info("Uploading Reel: %s (%d chars caption)", video_path.name, len(full_caption))
 
-    # Step 1: Create container
-    container_id = _create_media_container(
-        ig_user_id=ig_user_id,
-        access_token=access_token,
-        video_url=video_url,
-        caption=full_caption,
-        share_to_feed=share_to_feed,
-    )
+    # Step 1: Create container — from a given URL, or by sending the bytes directly.
+    if video_url:
+        container_id = _create_media_container(
+            ig_user_id=ig_user_id,
+            access_token=access_token,
+            video_url=video_url,
+            caption=full_caption,
+            share_to_feed=share_to_feed,
+        )
+    else:
+        container_id, upload_uri = _create_resumable_reel_container(
+            ig_user_id, access_token, full_caption, share_to_feed=share_to_feed)
+        _send_video_bytes(upload_uri, video_path, access_token)
 
     # Step 2: Wait for processing
     _poll_container_status(container_id, access_token)
