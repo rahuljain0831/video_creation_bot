@@ -312,41 +312,84 @@ def find_due_manifests(service):
     return due
 
 
+def _find_manifest(service, schedule_id):
+    """(manifest, drive_id, folder) for a schedule_id, searching pending/ then failed/.
+
+    failed/ too: an explicit schedule_id is how a failed upload is retried by hand.
+    The video is fetched by its Drive id, so it does not matter which folder it sits in.
+    """
+    from pipeline.drive_storage import download_from_drive, _get_subfolder
+    tmp_dir = Path(tempfile.mkdtemp())
+    for folder in ("pending", "failed"):
+        folder_id = _get_subfolder(folder)
+        results = service.files().list(
+            q=f"'{folder_id}' in parents and name contains '_schedule.json' and trashed=false",
+            spaces="drive",
+            fields="files(id, name)",
+            includeItemsFromAllDrives=True, supportsAllDrives=True,
+        ).execute()
+        for f in results.get("files", []):
+            if not f["name"].startswith(f"{schedule_id}_"):
+                continue
+            local = tmp_dir / f["name"]
+            download_from_drive(f["id"], local)
+            data = json.loads(local.read_text())
+            if data.get("schedule_id") == schedule_id:
+                log.info("Found manifest for schedule_id=%d in %s/", schedule_id, folder)
+                return data, f["id"], folder
+    return None
+
+
+def _requeue(service, schedule_id, when_utc) -> bool:
+    """Move a failed upload back to pending/ with a new scheduled_at. Returns True on success."""
+    from pipeline.drive_storage import move_drive_file, upload_to_drive
+
+    found = _find_manifest(service, schedule_id)
+    if not found:
+        log.error("Requeue: no manifest for schedule_id=%d", schedule_id)
+        return False
+    data, manifest_id, folder = found
+    new = {**data, "scheduled_at": when_utc.strftime("%Y-%m-%d %H:%M:%S"), "retry_count": 0}
+    tmp = Path(tempfile.mkdtemp()) / f"{schedule_id}_requeue_schedule.json"
+    tmp.write_text(json.dumps(new, indent=2))
+    upload_to_drive(tmp, folder_name="pending")
+    if folder == "failed":
+        # Video back to pending/ so failed/'s 14-day cleanup cannot delete it first;
+        # the old manifest goes to uploaded/ so it is never picked up twice.
+        move_drive_file(data["drive_file_id"], "pending")
+        move_drive_file(manifest_id, "uploaded")
+    log.info("Requeued schedule_id=%d for %s UTC", schedule_id, new["scheduled_at"])
+    return True
+
+
 def main():
     from pipeline.drive_storage import _build_service
 
     service = _build_service()
     conn, db_path, db_file_id = _load_state_db(service)
 
+    if len(sys.argv) > 1 and "@" in sys.argv[1]:
+        # Requeue mode: "598@2026-12-11T15:30,600@2026-12-12T15:30" (UTC).
+        # Puts a (failed) upload back in pending/ with a new time instead of posting now.
+        failures = 0
+        for item in sys.argv[1].split(","):
+            sid, when = item.strip().split("@")
+            if not _requeue(service, int(sid), datetime.strptime(when, "%Y-%m-%dT%H:%M")):
+                failures += 1
+        sys.exit(1 if failures else 0)
+
     if len(sys.argv) > 1 and sys.argv[1]:
         # Specific schedule_id mode
         schedule_id = int(sys.argv[1])
         log.info("Processing specific schedule_id=%d", schedule_id)
 
-        from pipeline.drive_storage import download_from_drive, _get_subfolder
-        tmp_dir = Path(tempfile.mkdtemp())
-        # failed/ too: an explicit schedule_id is how a failed upload is retried by hand.
-        # The video is fetched by its Drive id, so it does not matter which folder it sits in.
-        for folder in ("pending", "failed"):
-            folder_id = _get_subfolder(folder)
-            results = service.files().list(
-                q=f"'{folder_id}' in parents and name contains '_schedule.json' and trashed=false",
-                spaces="drive",
-                fields="files(id, name)",
-                includeItemsFromAllDrives=True, supportsAllDrives=True,
-            ).execute()
-            for f in results.get("files", []):
-                if not f["name"].startswith(f"{schedule_id}_"):
-                    continue
-                local = tmp_dir / f["name"]
-                download_from_drive(f["id"], local)
-                data = json.loads(local.read_text())
-                if data.get("schedule_id") == schedule_id:
-                    log.info("Found manifest for schedule_id=%d in %s/", schedule_id, folder)
-                    success = process_schedule(data, f["id"], service, conn)
-                    if conn is not None:
-                        _save_state_db(service, db_path, db_file_id)
-                    sys.exit(0 if success else 1)
+        found = _find_manifest(service, schedule_id)
+        if found:
+            data, manifest_id, _folder = found
+            success = process_schedule(data, manifest_id, service, conn)
+            if conn is not None:
+                _save_state_db(service, db_path, db_file_id)
+            sys.exit(0 if success else 1)
 
         log.warning("No manifest found for schedule_id=%d — likely processed by concurrent run", schedule_id)
         sys.exit(0)
