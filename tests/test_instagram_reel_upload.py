@@ -61,8 +61,7 @@ def test_send_video_bytes_raises_when_meta_says_no(monkeypatch, tmp_path):
 def test_upload_reel_never_touches_a_temp_host(monkeypatch, tmp_path, creds):
     video = tmp_path / "r.mp4"
     video.write_bytes(b"vid")
-    monkeypatch.setattr(ig, "_upload_to_temp_host",
-                        lambda *a, **k: pytest.fail("temp host must not be used for Reels"))
+    assert not hasattr(ig, "_upload_to_temp_host"), "anonymous temp hosts are gone for good"
     calls = []
     monkeypatch.setattr(ig, "_create_resumable_reel_container",
                         lambda ig_user_id, access_token, caption, share_to_feed=True:

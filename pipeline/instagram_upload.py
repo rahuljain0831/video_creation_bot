@@ -15,12 +15,6 @@ import requests
 log = logging.getLogger(__name__)
 
 GRAPH_API_BASE = "https://graph.facebook.com/v21.0"
-TEMP_HOSTS = [
-    {"name": "uguu", "url": "https://uguu.se/upload", "field": "files[]"},
-    {"name": "tmpfiles", "url": "https://tmpfiles.org/api/v1/upload", "field": "file"},
-    {"name": "0x0.st", "url": "https://0x0.st", "field": "file"},
-    {"name": "litterbox", "url": "https://litterbox.catbox.moe/resources/internals/api.php", "field": "fileToUpload"},
-]
 
 # Status polling config
 _POLL_INTERVAL_S = 5
@@ -32,58 +26,45 @@ _MIME_BY_EXT = {".mp4": "video/mp4", ".mov": "video/quicktime",
 
 
 def _mime_for(path) -> str:
-    """Content type from the extension. The temp hosts reject a mismatched type."""
+    """Content type from the extension, sent with the uploaded file."""
     return _MIME_BY_EXT.get(Path(path).suffix.lower(), "application/octet-stream")
 
 
-def _upload_to_temp_host(video_path: Path, mime: str | None = None) -> str:
-    """Upload a local file to a temporary public host.
+def _host_image_on_page(image_path: Path, creds: dict) -> str:
+    """Public URL for a local image, hosted by Meta itself.
 
-    Tries multiple hosts in order until one succeeds. Returns a public URL.
-    The Instagram Graph API needs the media at a public URL to create a
-    container — this bridges local files to that requirement.
+    The image goes up as an UNPUBLISHED photo on the account's Facebook Page
+    (never shown on the Page) and Instagram is handed its fbcdn URL. Replaces the
+    anonymous temp hosts: uguu.se died Dec 2026 and the tmpfiles fallback serves
+    an HTML redirect Instagram cannot read.
     """
-    mime = mime or _mime_for(video_path)
-    errors = []
-    for host in TEMP_HOSTS:
-        log.info("Trying temp host: %s ...", host["name"])
-        try:
-            with open(video_path, "rb") as f:
-                if host["name"] == "litterbox":
-                    resp = requests.post(
-                        host["url"],
-                        data={"reqtype": "fileupload", "time": "24h"},
-                        files={host["field"]: (video_path.name, f, mime)},
-                        timeout=300,
-                    )
-                else:
-                    resp = requests.post(
-                        host["url"],
-                        files={host["field"]: (video_path.name, f, mime)},
-                        timeout=300,
-                    )
-            resp.raise_for_status()
+    page_id = creds.get("page_id")
+    if not page_id:
+        raise ValueError("Instagram credentials have no page_id; re-run scripts/instagram_auth_setup.py")
+    from pipeline.facebook_upload import _get_page_access_token
 
-            # Parse URL from response (varies by host)
-            if host["name"] == "uguu":
-                data = resp.json()
-                url = data["files"][0]["url"]
-            elif host["name"] == "tmpfiles":
-                data = resp.json()
-                # tmpfiles.org needs /dl/ inserted for direct download
-                raw_url = data["data"]["url"]
-                url = raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
-            else:
-                url = resp.text.strip()
+    page_token = _get_page_access_token(creds["access_token"], page_id)
+    with open(image_path, "rb") as f:
+        resp = requests.post(
+            f"{GRAPH_API_BASE}/{page_id}/photos",
+            data={"published": "false", "access_token": page_token},
+            files={"source": (Path(image_path).name, f, _mime_for(image_path))},
+            timeout=120,
+        )
+    resp.raise_for_status()
+    photo_id = resp.json().get("id")
+    if not photo_id:
+        raise RuntimeError(f"Page photo upload failed: {resp.json()}")
 
-            if url.startswith("http"):
-                log.info("Temp upload done via %s: %s", host["name"], url)
-                return url
-            errors.append(f"{host['name']}: unexpected response: {url}")
-        except Exception as exc:
-            errors.append(f"{host['name']}: {exc}")
-            log.warning("Temp host %s failed: %s", host["name"], exc)
-    raise RuntimeError(f"All temp hosts failed: {'; '.join(errors)}")
+    resp = requests.get(f"{GRAPH_API_BASE}/{photo_id}",
+                        params={"fields": "images", "access_token": page_token}, timeout=30)
+    resp.raise_for_status()
+    images = resp.json().get("images") or []
+    if not images:
+        raise RuntimeError(f"No image URL for page photo {photo_id}")
+    url = max(images, key=lambda i: i.get("width", 0))["source"]
+    log.info("Image hosted as unpublished page photo %s", photo_id)
+    return url
 
 
 def _load_credentials(creds_path: Path) -> dict:
@@ -407,10 +388,9 @@ def upload_image_post(
             "Run: python scripts/instagram_auth_setup.py"
         )
 
-    if not image_url:
-        image_url = _upload_to_temp_host(image_path)
-
     creds = _load_credentials(creds_path)
+    if not image_url:
+        image_url = _host_image_on_page(image_path, creds)
 
     if hashtags:
         tag_str = " ".join(t if t.startswith("#") else f"#{t}" for t in hashtags)

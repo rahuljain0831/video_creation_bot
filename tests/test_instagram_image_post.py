@@ -58,7 +58,7 @@ def test_reel_container_is_unchanged(monkeypatch):
 def test_upload_image_post_publishes(monkeypatch, tmp_path, creds):
     img = tmp_path / "scene.jpg"
     img.write_bytes(b"\xff\xd8\xff\x00")
-    monkeypatch.setattr(ig, "_upload_to_temp_host", lambda p, mime=None: "https://x/scene.jpg")
+    monkeypatch.setattr(ig, "_host_image_on_page", lambda p, creds: "https://x/scene.jpg")
 
     container_kw = {}
     def capture_container(**kw):
@@ -80,7 +80,7 @@ def test_upload_image_post_publishes(monkeypatch, tmp_path, creds):
 def test_hashtags_formatted_with_and_without_hash(monkeypatch, tmp_path, creds):
     img = tmp_path / "img.jpg"
     img.write_bytes(b"\xff\xd8")
-    monkeypatch.setattr(ig, "_upload_to_temp_host", lambda p, mime=None: "https://x/img.jpg")
+    monkeypatch.setattr(ig, "_host_image_on_page", lambda p, creds: "https://x/img.jpg")
 
     container_kw = {}
     monkeypatch.setattr(ig, "_create_media_container",
@@ -96,7 +96,7 @@ def test_hashtags_formatted_with_and_without_hash(monkeypatch, tmp_path, creds):
 def test_caption_truncated_to_2200_chars(monkeypatch, tmp_path, creds):
     img = tmp_path / "img.jpg"
     img.write_bytes(b"\xff\xd8")
-    monkeypatch.setattr(ig, "_upload_to_temp_host", lambda p, mime=None: "https://x/img.jpg")
+    monkeypatch.setattr(ig, "_host_image_on_page", lambda p, creds: "https://x/img.jpg")
 
     container_kw = {}
     monkeypatch.setattr(ig, "_create_media_container",
@@ -117,13 +117,13 @@ def test_upload_image_post_rejects_png_before_checking_credentials(tmp_path):
         ig.upload_image_post(img, "c", credentials_file=tmp_path / "missing.json")
 
 
-def test_upload_image_post_skips_temp_host_when_url_provided(monkeypatch, tmp_path, creds):
+def test_upload_image_post_skips_hosting_when_url_provided(monkeypatch, tmp_path, creds):
     img = tmp_path / "scene.jpg"
     img.write_bytes(b"\xff\xd8")
 
     upload_calls = []
-    monkeypatch.setattr(ig, "_upload_to_temp_host",
-                        lambda p, mime=None: upload_calls.append(p) or "should-not-happen")
+    monkeypatch.setattr(ig, "_host_image_on_page",
+                        lambda p, creds: upload_calls.append(p) or "should-not-happen")
 
     container_kw = {}
     monkeypatch.setattr(ig, "_create_media_container",
@@ -140,3 +140,45 @@ def test_upload_image_post_skips_temp_host_when_url_provided(monkeypatch, tmp_pa
 def test_upload_image_post_rejects_a_missing_file(tmp_path, creds):
     with pytest.raises(FileNotFoundError):
         ig.upload_image_post(tmp_path / "gone.jpg", "c", credentials_file=creds)
+
+
+class _Resp:
+    def __init__(self, body):
+        self.body = body
+    def raise_for_status(self): pass
+    def json(self): return self.body
+
+
+def test_image_is_hosted_as_unpublished_page_photo(monkeypatch, tmp_path):
+    """Meta hosts the image itself: no third-party temp host (uguu died Dec 2026)."""
+    img = tmp_path / "scene.jpg"
+    img.write_bytes(b"\xff\xd8")
+    import pipeline.facebook_upload as fb
+    monkeypatch.setattr(fb, "_get_page_access_token", lambda tok, pid: f"page-{tok}-{pid}")
+    posts, gets = [], []
+
+    def fake_post(url, data=None, files=None, timeout=None):
+        posts.append((url, data, files))
+        return _Resp({"id": "photo-7"})
+
+    def fake_get(url, params=None, timeout=None):
+        gets.append((url, params))
+        return _Resp({"images": [{"source": "https://scontent.fbcdn.net/big.jpg", "width": 1080},
+                                 {"source": "https://scontent.fbcdn.net/small.jpg", "width": 320}]})
+
+    monkeypatch.setattr(ig.requests, "post", fake_post)
+    monkeypatch.setattr(ig.requests, "get", fake_get)
+    url = ig._host_image_on_page(img, {"access_token": "tok", "page_id": "P1"})
+    assert url == "https://scontent.fbcdn.net/big.jpg"
+    (purl, pdata, pfiles), = posts
+    assert purl.endswith("/P1/photos")
+    assert pdata["published"] == "false" and pdata["access_token"] == "page-tok-P1"
+    assert pfiles["source"][2] == "image/jpeg"
+    assert gets[0][0].endswith("/photo-7") and gets[0][1]["fields"] == "images"
+
+
+def test_hosting_needs_a_page_id(tmp_path):
+    img = tmp_path / "scene.jpg"
+    img.write_bytes(b"\xff\xd8")
+    with pytest.raises(ValueError, match="page_id"):
+        ig._host_image_on_page(img, {"access_token": "tok"})
